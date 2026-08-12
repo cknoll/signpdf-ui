@@ -397,6 +397,46 @@ class TestEncryptedPdfFlow(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(copy.exists(), "temporary decrypted copy leaked")
         self.assertFalse(copy.parent.exists(), "temporary directory leaked")
 
+    async def test_070_cli_start_with_encrypted_file(self):
+        """`signpdf-ui enc.pdf` skips step 1 — the unlock dialog must still appear."""
+        app = SignPdfUiApp(initial_files=[self.enc_empty])
+        async with app.run_test(size=(120, 40)) as pilot:
+            for _ in range(4):
+                await pilot.pause()
+
+            self.assertIsInstance(
+                app.screen,
+                EncryptedPdfModal,
+                "starting with an encrypted file on the command line must ask for the password",
+            )
+
+            await pilot.press("enter")
+            for _ in range(4):
+                await pilot.pause()
+
+            self.assertIsInstance(app.screen, SelectModeScreen)
+            self.assertIn(self.enc_empty, app.wizard.decrypted)
+            # Going back must land on step 1, not on a half-initialized screen.
+            await pilot.press("alt+left")
+            for _ in range(3):
+                await pilot.pause()
+            self.assertIsInstance(app.screen, SelectFilesScreen)
+
+    async def test_080_cli_start_cancel_stays_in_step_1(self):
+        """Cancelling the unlock dialog must not push step 2."""
+        app = SignPdfUiApp(initial_files=[self.enc_pw])
+        async with app.run_test(size=(120, 40)) as pilot:
+            for _ in range(4):
+                await pilot.pause()
+            self.assertIsInstance(app.screen, EncryptedPdfModal)
+
+            await pilot.click("#cancel")
+            for _ in range(4):
+                await pilot.pause()
+
+            self.assertIsInstance(app.screen, SelectFilesScreen)
+            self.assertEqual(app.wizard.decrypted, {})
+
     async def test_060_field_list_uses_decrypted_copy(self):
         """PickFieldScreen must list the fields of the unlocked copy, not fail."""
         app = SignPdfUiApp()
