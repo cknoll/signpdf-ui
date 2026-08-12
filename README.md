@@ -84,6 +84,24 @@ When you choose **"Place the signature in a custom area"**, the UI automatically
 
 > **Note:** Save with **Ctrl+S** in Okular (not the sidecar `.okular` format). Draw exactly one rectangle — the UI will complain otherwise.
 
+### Password-protected (encrypted) PDFs
+
+pyhanko refuses to touch encrypted PDFs and aborts with
+`Failed to read PDF file: No key available to decrypt, please authenticate first.`
+This also affects files that open in any viewer without asking, because they use an
+**empty** user password — a common artifact of document workflows in public administration.
+
+signpdf-ui detects this right after file selection and offers to unlock the file:
+
+- If the empty password works, the dialog says so and a single **Unlock** press is enough.
+- Otherwise you can type the password (with retries) or cancel the signing.
+- The file is then decrypted into a temporary copy (owner-readable only) that is
+  removed when you leave the wizard. The original file is never modified.
+- The **signed output has no password protection** — the UI points this out on the
+  confirmation and result screens.
+
+The equivalent manual workaround is `qpdf --password='' --decrypt in.pdf out.pdf`.
+
 ### Non-interactive CLI
 
 For (batch) signing without the UI, use `pyhanko sign addsig` directly — the confirmation screen in the UI shows the exact invocation, which you can copy to the clipboard as a starting point.

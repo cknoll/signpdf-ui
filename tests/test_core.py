@@ -13,6 +13,8 @@ from pathlib import Path
 
 from signpdf_ui import core, paths
 
+from .helpers import make_encrypted_pdf
+
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -240,6 +242,88 @@ class TestIsWrongPasswordError(unittest.TestCase):
 
     def test_030_empty_stderr_not_flagged(self):
         self.assertFalse(core.is_wrong_password_error(""))
+
+
+class TestEncryptedPdfDetection(unittest.TestCase):
+    """Encrypted-PDF handling: detection, password check, decryption, cleanup."""
+
+    PLAIN = FIXTURES / "demo-form-with-sign-fields.pdf"
+
+    # Real stderr of `pyhanko sign list` on a password-protected PDF.
+    _ENCRYPTED_STDERR = (
+        "2026-08-12 15:29:58,630 - cli - ERROR - Failed to read PDF file: "
+        "No key available to decrypt, please authenticate first.\n"
+        "Error: Failed to read PDF file: No key available to decrypt, "
+        "please authenticate first.\n"
+    )
+
+    def setUp(self):
+        self._tmp = Path(tempfile.mkdtemp())
+        self.enc_empty = make_encrypted_pdf(self.PLAIN, self._tmp / "enc_empty.pdf", user_password="")
+        self.enc_pw = make_encrypted_pdf(self.PLAIN, self._tmp / "enc_pw.pdf", user_password="geheim")
+
+    def tearDown(self):
+        shutil.rmtree(self._tmp, ignore_errors=True)
+
+    def test_010_is_encryption_error(self):
+        self.assertTrue(core.is_encryption_error(self._ENCRYPTED_STDERR))
+        self.assertFalse(core.is_encryption_error("Error: Generic processing error.\n"))
+        self.assertFalse(core.is_encryption_error(""))
+
+    def test_020_is_encrypted_pdf(self):
+        self.assertFalse(core.is_encrypted_pdf(self.PLAIN))
+        self.assertTrue(core.is_encrypted_pdf(self.enc_empty))
+        self.assertTrue(core.is_encrypted_pdf(self.enc_pw))
+
+    def test_030_is_encrypted_pdf_tolerates_garbage(self):
+        junk = self._tmp / "junk.pdf"
+        junk.write_bytes(b"not a pdf at all")
+        self.assertFalse(core.is_encrypted_pdf(junk))
+
+    def test_040_check_pdf_password_empty(self):
+        """The empty password must be recognized as valid — the common real-world case."""
+        self.assertTrue(core.check_pdf_password(self.enc_empty, ""))
+        self.assertFalse(core.check_pdf_password(self.enc_empty, "geheim"))
+
+    def test_050_check_pdf_password_non_empty(self):
+        self.assertFalse(core.check_pdf_password(self.enc_pw, ""))
+        self.assertTrue(core.check_pdf_password(self.enc_pw, "geheim"))
+        self.assertFalse(core.check_pdf_password(self.enc_pw, "wrong"))
+
+    def test_060_check_pdf_password_on_plain_pdf(self):
+        """An unencrypted PDF accepts anything — nothing to unlock."""
+        self.assertTrue(core.check_pdf_password(self.PLAIN, ""))
+
+    def test_070_make_decrypted_copy(self):
+        copy = core.make_decrypted_copy(self.enc_pw, "geheim")
+        try:
+            self.assertTrue(copy.is_file())
+            self.assertFalse(core.is_encrypted_pdf(copy), "copy must not be encrypted anymore")
+            self.assertEqual(copy.name, self.enc_pw.name, "copy keeps the original file name")
+            self.assertEqual(copy.stat().st_mode & 0o777, 0o600, "plaintext copy must be owner-only")
+            # The signature fields of the original survive the round trip.
+            self.assertGreaterEqual(len(core.parse_rects(copy.read_bytes())), 3)
+        finally:
+            core.cleanup_decrypted_copy(copy)
+
+    def test_080_make_decrypted_copy_wrong_password(self):
+        with self.assertRaises(ValueError):
+            core.make_decrypted_copy(self.enc_pw, "wrong")
+
+    def test_090_cleanup_removes_copy_and_tempdir(self):
+        copy = core.make_decrypted_copy(self.enc_empty, "")
+        parent = copy.parent
+        core.cleanup_decrypted_copy(copy)
+        self.assertFalse(copy.exists())
+        self.assertFalse(parent.exists(), "the temporary directory must be removed as well")
+
+    def test_100_cleanup_keeps_foreign_directory(self):
+        """cleanup must never remove a directory it did not create."""
+        target = self._tmp / "enc_empty.pdf.dec"
+        core.decrypt_pdf(self.enc_empty, "", target)
+        core.cleanup_decrypted_copy(target)
+        self.assertFalse(target.exists())
+        self.assertTrue(self._tmp.exists())
 
 
 if __name__ == "__main__":

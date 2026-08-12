@@ -15,6 +15,8 @@ from pathlib import Path
 
 from signpdf_ui import core, paths
 
+from .helpers import make_encrypted_pdf
+
 
 FIXTURES = Path(__file__).parent / "fixtures"
 TEST_CERT = FIXTURES / "test_identity.p12"
@@ -37,9 +39,8 @@ def _pyhanko_available_or_fail():
     return False
 
 
-@unittest.skipUnless(_pyhanko_available_or_fail(), "pyhanko not on PATH")
-class TestSignE2E(unittest.TestCase):
-    """Drives the same code path the TUI uses, end to end."""
+class _SignE2EMixin:
+    """setUp/tearDown plus a signing helper shared by the e2e test cases."""
 
     def setUp(self):
         self._tmp = Path(tempfile.mkdtemp())
@@ -54,8 +55,13 @@ class TestSignE2E(unittest.TestCase):
         shutil.rmtree(self._tmp, ignore_errors=True)
 
     def _run_sign(self, input_pdf: Path, field: str) -> Path:
+        """Copy input_pdf into the temp dir, sign it there and return the output path."""
         work_input = self._tmp / input_pdf.name
-        shutil.copy2(input_pdf, work_input)
+        if work_input != input_pdf:
+            shutil.copy2(input_pdf, work_input)
+        return self._sign_in_place(work_input, field)
+
+    def _sign_in_place(self, work_input: Path, field: str) -> Path:
         out = core.output_path_for(work_input)
         cmd = core.build_sign_command(
             input_file=work_input.resolve(),
@@ -79,6 +85,11 @@ class TestSignE2E(unittest.TestCase):
                 f"cmd: {cmd}\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
             )
         return out
+
+
+@unittest.skipUnless(_pyhanko_available_or_fail(), "pyhanko not on PATH")
+class TestSignE2E(_SignE2EMixin, unittest.TestCase):
+    """Drives the same code path the TUI uses, end to end."""
 
     def test_010_sign_existing_field(self):
         out = self._run_sign(
@@ -144,6 +155,64 @@ class TestSignE2E(unittest.TestCase):
             core.is_wrong_password_error(proc.stderr),
             f"expected a password error.\nstdout: {proc.stdout}\nstderr: {proc.stderr}",
         )
+
+
+@unittest.skipUnless(_pyhanko_available_or_fail(), "pyhanko not on PATH")
+class TestEncryptedPdfE2E(_SignE2EMixin, unittest.TestCase):
+    """Password-protected inputs must be signable via a temporary decrypted copy.
+
+    Reproduces the report: pyhanko aborts with "No key available to decrypt,
+    please authenticate first" on PDFs that many viewers open without asking
+    (empty user password). The manual workaround was `qpdf --password='' --decrypt`.
+    """
+
+    def test_010_pyhanko_fails_on_encrypted_input(self):
+        enc = make_encrypted_pdf(
+            FIXTURES / "demo-form-with-sign-fields.pdf", self._tmp / "enc.pdf", user_password=""
+        )
+        proc = subprocess.run(
+            ["pyhanko", "sign", "list", str(enc)], capture_output=True, text=True
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertTrue(
+            core.is_encryption_error(proc.stderr),
+            f"encryption error not recognized in: {proc.stderr!r}",
+        )
+
+    def test_020_sign_after_decrypting_empty_password(self):
+        enc = make_encrypted_pdf(
+            FIXTURES / "demo-form-with-sign-fields.pdf", self._tmp / "enc.pdf", user_password=""
+        )
+        self.assertTrue(core.is_encrypted_pdf(enc))
+        self.assertTrue(core.check_pdf_password(enc, ""))
+
+        copy = core.make_decrypted_copy(enc, "")
+        try:
+            # Signature fields are readable again ...
+            self.assertIn("Person3", core.list_fields(copy))
+            # ... and signing the copy works.
+            out = self._sign_in_place(copy, field="Person3")
+            self.assertTrue(out.is_file())
+            self.assertGreater(out.stat().st_size, 0)
+            self.assertFalse(
+                core.is_encrypted_pdf(out), "signed output is no longer password-protected"
+            )
+        finally:
+            core.cleanup_decrypted_copy(copy)
+        self.assertFalse(copy.exists(), "the temporary decrypted copy must be deleted")
+
+    def test_030_sign_after_decrypting_real_password(self):
+        enc = make_encrypted_pdf(
+            FIXTURES / "demo-form-with-sign-fields.pdf", self._tmp / "enc.pdf", user_password="s3cret"
+        )
+        self.assertFalse(core.check_pdf_password(enc, ""))
+        self.assertTrue(core.check_pdf_password(enc, "s3cret"))
+        copy = core.make_decrypted_copy(enc, "s3cret")
+        try:
+            out = self._sign_in_place(copy, field="Person1")
+            self.assertTrue(out.is_file())
+        finally:
+            core.cleanup_decrypted_copy(copy)
 
 
 @unittest.skipUnless(_pyhanko_available_or_fail(), "pyhanko not on PATH")

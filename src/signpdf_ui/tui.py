@@ -183,6 +183,18 @@ class WizardState:
         self.mode: str = ""  # "field" or "geometry"
         self.field: str = ""  # final --field argument
         self.cert: Optional[Path] = None
+        # original path -> temporary decrypted copy (only for encrypted inputs)
+        self.decrypted: dict = {}
+
+    def source_for(self, file: Path) -> Path:
+        """The file pyhanko should actually read: the decrypted copy if there is one."""
+        return self.decrypted.get(file, file)
+
+    def cleanup_decrypted(self) -> None:
+        """Delete all temporary decrypted copies."""
+        for copy in self.decrypted.values():
+            core.cleanup_decrypted_copy(copy)
+        self.decrypted = {}
 
 
 class SelectFilesScreen(Screen):
@@ -283,7 +295,17 @@ class SelectFilesScreen(Screen):
             status.update(f"No PDF files match: {pattern}")
             return
         self.app.wizard.files = files  # type: ignore[attr-defined]
-        self.app.push_screen(SelectModeScreen())
+        status.update("")
+
+        def _continue(ok: bool) -> None:
+            if ok:
+                self.app.push_screen(SelectModeScreen())
+            else:
+                status.update("Signing cancelled — the selected PDF is password-protected.")
+
+        # Encrypted PDFs are unlocked here so every later step (field listing,
+        # rect extraction, signing) works on a readable file.
+        self.app.unlock_encrypted_files(files, _continue)  # type: ignore[attr-defined]
 
 
 class SelectModeScreen(Screen):
@@ -340,16 +362,25 @@ class PickFieldScreen(Screen):
         yield Footer()
 
     def on_mount(self) -> None:
-        files: List[Path] = self.app.wizard.files  # type: ignore[attr-defined]
-        first = files[0]
+        wiz: WizardState = self.app.wizard  # type: ignore[attr-defined]
+        first = wiz.files[0]
         hint: Static = self.query_one("#hint", Static)
         hint.update(f"Fields detected in: {first}")
         lv: ListView = self.query_one("#fields", ListView)
         try:
-            for name in core.list_fields(first):
+            for name in core.list_fields(wiz.source_for(first)):
                 lv.append(ListItem(Label(name)))
             if lv.children:
                 lv.index = 0
+        except subprocess.CalledProcessError as exc:
+            stderr = exc.stderr or ""
+            if core.is_encryption_error(stderr):
+                hint.update(
+                    f"{first} is password-protected — go back to step 1 and select it "
+                    "again to unlock it."
+                )
+            else:
+                hint.update(f"Could not list fields in {first}: {stderr.strip() or exc}")
         except Exception as exc:  # noqa: BLE001
             hint.update(f"Could not list fields in {first}: {exc}")
 
@@ -399,9 +430,10 @@ class PickGeometryScreen(Screen):
         yield Footer()
 
     def on_mount(self) -> None:
-        files: List[Path] = self.app.wizard.files  # type: ignore[attr-defined]
+        wiz: WizardState = self.app.wizard  # type: ignore[attr-defined]
+        files: List[Path] = wiz.files
         try:
-            rects = core.extract_rects(files[0])
+            rects = core.extract_rects(wiz.source_for(files[0]))
             self._original_rects = rects
             lv: ListView = self.query_one("#rects", ListView)
             for rect in rects:
@@ -426,15 +458,16 @@ class PickGeometryScreen(Screen):
 
     @on(Button.Pressed, "#okular_open")
     def _okular_open(self) -> None:
-        files: List[Path] = self.app.wizard.files  # type: ignore[attr-defined]
+        wiz: WizardState = self.app.wizard  # type: ignore[attr-defined]
+        source = wiz.source_for(wiz.files[0])
         try:
-            self._original_rects = core.extract_rects(files[0])
+            self._original_rects = core.extract_rects(source)
         except Exception:
             self._original_rects = []
         fd, tmp_str = tempfile.mkstemp(suffix=".pdf", prefix="signpdf-rect-")
         os.close(fd)
         self._okular_temp = Path(tmp_str)
-        shutil.copy2(files[0], self._okular_temp)
+        shutil.copy2(source, self._okular_temp)
         self.query_one("#status", Static).update(
             "Okular opened. Draw ONE rectangle annotation\n"
             "(1. Activate annotation toolbar from *Tools* menu or press (F6);\n"
@@ -724,6 +757,71 @@ class PasswordModal(ModalScreen):
         self.dismiss(None)
 
 
+class EncryptedPdfModal(ModalScreen):
+    """Asks for the password of an encrypted (password-protected) PDF.
+
+    Dismisses with the accepted password (possibly ""), or None if the user
+    cancels. The password is verified inside the modal, so a wrong entry can
+    be corrected without leaving the dialog.
+    """
+
+    BINDINGS = [
+        *_LR,
+        Binding("escape", "cancel", show=False),
+    ]
+
+    def __init__(self, pdf_file: Path, empty_password_works: bool) -> None:
+        super().__init__()
+        self._pdf_file = pdf_file
+        self._empty_ok = empty_password_works
+
+    def compose(self) -> ComposeResult:
+        if self._empty_ok:
+            explanation = (
+                "It uses an [b]empty password[/b], which is already filled in below —\n"
+                "just press [b]Unlock[/b] to continue."
+            )
+        else:
+            explanation = "Please enter the password needed to open it."
+        yield Vertical(
+            Static("[b]This PDF is password-protected[/b]\n", classes="warning-title"),
+            Static(f"{self._pdf_file.name}\n"),
+            Static(f"{explanation}\n"),
+            Label("Password:"),
+            Input(password=True, placeholder="(empty)", id="pdf_pw"),
+            Static(
+                "A temporary decrypted copy is created for signing and deleted afterwards.\n"
+                "Note: the signed output file will [b]not[/b] be password-protected.",
+                classes="feedback-hint",
+            ),
+            Horizontal(
+                Button("Unlock  [↵ Enter]", id="unlock", variant="primary"),
+                Button("Cancel signing", id="cancel"),
+            ),
+            Static("", id="status"),
+            id="modal_inner",
+        )
+
+    def on_mount(self) -> None:
+        self.query_one("#pdf_pw", Input).focus()
+
+    @on(Input.Submitted, "#pdf_pw")
+    @on(Button.Pressed, "#unlock")
+    def _unlock(self) -> None:
+        pw_input = self.query_one("#pdf_pw", Input)
+        password = pw_input.value
+        if core.check_pdf_password(self._pdf_file, password):
+            self.dismiss(password)
+            return
+        pw_input.value = ""
+        pw_input.focus()
+        self.query_one("#status", Static).update("Wrong password — please try again.")
+
+    @on(Button.Pressed, "#cancel")
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
 class ConfirmScreen(Screen):
     """Shows a summary, the pyhanko command(s) inline, and triggers signing."""
 
@@ -755,6 +853,18 @@ class ConfirmScreen(Screen):
             if n == 1
             else f"FYI: these {n} commands will be executed:"
         )
+        n_decrypted = len(wiz.decrypted)
+        if n_decrypted:
+            word = "file was" if n_decrypted == 1 else "files were"
+            decrypt_note = [
+                Static(
+                    f"[b]Note:[/b] {n_decrypted} password-protected {word} unlocked for signing.\n"
+                    "The signed output will not be password-protected.\n",
+                    classes="warning-title",
+                )
+            ]
+        else:
+            decrypt_note = []
         yield Header()
         yield Vertical(
             Static("[b]Confirm[/b]\n"),
@@ -764,6 +874,7 @@ class ConfirmScreen(Screen):
                 f"Certificate:    {cert_name}\n"
                 f"Files ({n}):\n{files_preview}\n"
             ),
+            *decrypt_note,
             Horizontal(
                 Button("Sign", id="sign", variant="primary"),
                 Button("Back (Alt+←)", id="back"),
@@ -788,7 +899,7 @@ class ConfirmScreen(Screen):
         wiz: WizardState = self.app.wizard  # type: ignore[attr-defined]
         for f in wiz.files:
             cmd = core.build_sign_command(
-                input_file=f,
+                input_file=wiz.source_for(f),
                 output_file=core.output_path_for(f),
                 field=wiz.field,
                 cert_path=wiz.cert,
@@ -833,7 +944,7 @@ class ConfirmScreen(Screen):
         is_demo = bool(wiz.files) and _is_demo_file(wiz.files[0])
         self.app.push_screen(PasswordModal(is_demo=is_demo), callback=self._on_password)
 
-    def _on_password(self, password: Optional[str]) -> None:
+    def _on_password(self, password: Optional[str], _encryption_retry: bool = False) -> None:
         if password is None:
             return
         cfg = _load_config_or_none()
@@ -844,7 +955,7 @@ class ConfirmScreen(Screen):
         for f in wiz.files:
             out = core.output_path_for(f)
             cmd = core.build_sign_command(
-                input_file=f,
+                input_file=wiz.source_for(f),
                 output_file=out,
                 field=wiz.field,
                 cert_path=wiz.cert,
@@ -859,12 +970,26 @@ class ConfirmScreen(Screen):
                 start_new_session=True,  # detaches /dev/tty so getpass reads stdin
             )
             results.append((f, out, proc.returncode, proc.stderr or ""))
-        if all(rc != 0 for _, _, rc, _ in results) and any(
-            core.is_wrong_password_error(stderr) for _, _, _, stderr in results
-        ):
+        all_failed = all(rc != 0 for _, _, rc, _ in results)
+        if all_failed and any(core.is_wrong_password_error(stderr) for _, _, _, stderr in results):
             self.app.push_screen(WrongPasswordModal(), callback=self._on_wrong_password)
             return
-        self.app.push_screen(SignResultScreen(results=results))
+        if (
+            all_failed
+            and not _encryption_retry
+            and any(core.is_encryption_error(stderr) for _, _, _, stderr in results)
+        ):
+            # Safety net: the input turned out to be encrypted although the
+            # up-front check in unlock_encrypted_files did not flag it.
+            def _after_unlock(ok: bool) -> None:
+                if ok:
+                    self._on_password(password, _encryption_retry=True)
+                else:
+                    self.app.push_screen(SignResultScreen(results=results))
+
+            self.app.unlock_encrypted_files(wiz.files, _after_unlock)
+            return
+        self.app.push_screen(SignResultScreen(results=results, decrypted=bool(wiz.decrypted)))
 
     def _on_wrong_password(self, retry: bool) -> None:
         if retry:
@@ -880,9 +1005,10 @@ class SignResultScreen(Screen):
         *_LR,
     ]
 
-    def __init__(self, results: List) -> None:
+    def __init__(self, results: List, decrypted: bool = False) -> None:
         super().__init__()
         self._results = results  # List of (in_path, out_path, returncode, stderr)
+        self._decrypted = decrypted
         self._success_outputs: List[Path] = [
             out for _, out, rc, _ in results if rc == 0 and out.is_file()
         ]
@@ -895,10 +1021,21 @@ class SignResultScreen(Screen):
             if rc != 0:
                 for line in (stderr or "").strip().splitlines()[:4]:
                     lines.append(f"      {line}")
+        decrypt_note = (
+            [
+                Static(
+                    "Reminder: the input was password-protected — the signed output is not.\n",
+                    classes="warning-title",
+                )
+            ]
+            if self._decrypted and self._success_outputs
+            else []
+        )
         yield Header()
         yield Vertical(
             Static("[b]Signing results[/b]\n"),
             Static("\n".join(lines) + "\n"),
+            *decrypt_note,
             *[
                 Button(f"Open {out_f.name} in Okular", id=f"okular_{i}")
                 for i, out_f in enumerate(self._success_outputs)
@@ -909,6 +1046,8 @@ class SignResultScreen(Screen):
 
     @on(Button.Pressed, "#done")
     def action_done(self) -> None:
+        # Leaving the wizard: drop the temporary plaintext copies.
+        self.app.wizard.cleanup_decrypted()  # type: ignore[attr-defined]
         # screen_stack[0] is Textual's blank base Screen; [1] is MainMenu.
         while len(self.app.screen_stack) > 2:
             self.app.pop_screen()
@@ -1027,6 +1166,16 @@ class SignPdfUiApp(App):
     WrongPasswordModal #modal_inner {
         border: solid $error;
     }
+    /* height: auto keeps the dialog compact so the status line stays right
+       below the buttons instead of being pushed to the screen bottom. */
+    EncryptedPdfModal #modal_inner {
+        border: solid $warning;
+        height: auto;
+    }
+    EncryptedPdfModal Horizontal {
+        height: auto;
+        margin-top: 1;
+    }
     WrongPasswordModal Horizontal {
         margin-top: 1;
     }
@@ -1064,7 +1213,78 @@ class SignPdfUiApp(App):
         if self._initial_files:
             self.wizard.files = self._initial_files
             self.push_screen(SelectFilesScreen(initial_pattern=str(self._initial_files[0])))
-            self.push_screen(SelectModeScreen())
+            self.unlock_encrypted_files(
+                self._initial_files,
+                lambda ok: self.push_screen(SelectModeScreen()) if ok else None,
+            )
+
+    def on_unmount(self) -> None:
+        # Safety net: never leave plaintext copies behind, even on Ctrl+q.
+        self.wizard.cleanup_decrypted()
+
+    def unlock_encrypted_files(self, files: List[Path], on_done) -> None:
+        """Make sure every file in `files` is readable by pyhanko, then call on_done(ok).
+
+        Encrypted files are unlocked interactively (see EncryptedPdfModal) and
+        replaced by temporary decrypted copies in ``wizard.decrypted``.
+        ``on_done(False)`` means the user cancelled.
+
+        If nothing is encrypted, on_done is called synchronously so the common
+        case behaves exactly as before.
+        """
+
+        self.wizard.cleanup_decrypted()
+        try:
+            encrypted = [f for f in files if core.is_encrypted_pdf(f)]
+        except Exception:  # noqa: BLE001 - fall back to the regular error paths
+            encrypted = []
+        if not encrypted:
+            on_done(True)
+            return
+        self._unlock_next(encrypted, 0, on_done, known_passwords=[])
+
+    def _unlock_next(self, encrypted: List[Path], idx: int, on_done, known_passwords: List[str]) -> None:
+        if idx >= len(encrypted):
+            on_done(True)
+            return
+        pdf = encrypted[idx]
+
+        # Try the empty password and any password that already worked before,
+        # so a batch of files from the same source needs at most one prompt.
+        auto = next((pw for pw in known_passwords if core.check_pdf_password(pdf, pw)), None)
+        if auto is not None:
+            self._apply_password(pdf, auto, encrypted, idx, on_done, known_passwords)
+            return
+
+        empty_ok = core.check_pdf_password(pdf, "")
+
+        def _got_password(password: Optional[str]) -> None:
+            if password is None:
+                self.wizard.cleanup_decrypted()
+                on_done(False)
+                return
+            self._apply_password(pdf, password, encrypted, idx, on_done, known_passwords)
+
+        self.push_screen(EncryptedPdfModal(pdf, empty_password_works=empty_ok), callback=_got_password)
+
+    def _apply_password(
+        self, pdf: Path, password: str, encrypted: List[Path], idx: int, on_done, known_passwords: List[str]
+    ) -> None:
+        try:
+            self.wizard.decrypted[pdf] = core.make_decrypted_copy(pdf, password)
+        except Exception as exc:  # noqa: BLE001
+            self.wizard.cleanup_decrypted()
+            self.push_screen(
+                MessageScreen(
+                    title="Could not decrypt PDF",
+                    text=f"{pdf}\n\n{exc}",
+                )
+            )
+            on_done(False)
+            return
+        if password not in known_passwords:
+            known_passwords.append(password)
+        self._unlock_next(encrypted, idx + 1, on_done, known_passwords)
 
     def action_show_help(self) -> None:
         self.push_screen(HelpScreen())

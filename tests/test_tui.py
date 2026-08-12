@@ -6,6 +6,7 @@ TestConfirmScreenLayout: headless Textual pilot tests for visual layout.
 """
 
 import inspect
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,13 +14,12 @@ from unittest.mock import patch
 
 from textual.app import App
 from textual.screen import Screen
-from textual.widgets import Button, Checkbox, Input, ListView, RichLog, TextArea
-
-from unittest.mock import patch
+from textual.widgets import Button, Checkbox, Input, Label, ListView, RichLog, Static, TextArea
 
 from signpdf_ui import core, paths
 from signpdf_ui.tui import (
     ConfirmScreen,
+    EncryptedPdfModal,
     FeedbackModal,
     PickCertScreen,
     PickFieldScreen,
@@ -28,6 +28,8 @@ from signpdf_ui.tui import (
     SelectModeScreen,
     SignPdfUiApp,
 )
+
+from .helpers import make_encrypted_pdf
 
 
 class TestPickGeometryWorker(unittest.TestCase):
@@ -281,6 +283,137 @@ class TestFeedbackModal(unittest.IsolatedAsyncioTestCase):
                 mock_send.assert_called_once()
                 args, kwargs = mock_send.call_args
                 self.assertEqual(args[0], "Test feedback message")
+
+
+class TestEncryptedPdfFlow(unittest.IsolatedAsyncioTestCase):
+    """Selecting a password-protected PDF must trigger the unlock dialog."""
+
+    def setUp(self):
+        self._tmp = Path(tempfile.mkdtemp())
+        plain = paths.fixture_path("demo-form-with-sign-fields.pdf")
+        self.enc_empty = make_encrypted_pdf(plain, self._tmp / "enc_empty.pdf", user_password="")
+        self.enc_pw = make_encrypted_pdf(plain, self._tmp / "enc_pw.pdf", user_password="s3cret")
+
+    def tearDown(self):
+        shutil.rmtree(self._tmp, ignore_errors=True)
+
+    async def _select_file(self, app, pilot, pdf: Path):
+        """Run step 1 of the wizard with `pdf` as the only match."""
+        with patch("signpdf_ui.core.expand_pdf_patterns", return_value=[pdf]):
+            await app.push_screen(SelectFilesScreen())
+            await pilot.pause()
+            await pilot.click("#next")
+            for _ in range(4):
+                await pilot.pause()
+
+    async def test_010_empty_password_is_offered(self):
+        """A PDF with an empty user password: dialog says so and Enter unlocks it."""
+        app = SignPdfUiApp()
+        async with app.run_test(size=(120, 40)) as pilot:
+            await self._select_file(app, pilot, self.enc_empty)
+
+            self.assertIsInstance(
+                app.screen, EncryptedPdfModal, "encrypted PDF must open the unlock dialog"
+            )
+            texts = " ".join(str(s.renderable) for s in app.screen.query(Static))
+            self.assertIn("empty password", texts)
+            self.assertIn("not", texts.lower())  # warning about the unprotected output
+
+            # The pre-filled empty password is accepted straight away.
+            await pilot.press("enter")
+            for _ in range(4):
+                await pilot.pause()
+
+            self.assertIsInstance(app.screen, SelectModeScreen, "unlocking must continue the wizard")
+            self.assertIn(self.enc_empty, app.wizard.decrypted)
+            copy = app.wizard.decrypted[self.enc_empty]
+            self.assertTrue(copy.is_file())
+            self.assertFalse(core.is_encrypted_pdf(copy))
+            # The wizard signs the copy but names the output after the original.
+            self.assertEqual(app.wizard.source_for(self.enc_empty), copy)
+            self.assertEqual(
+                core.output_path_for(self.enc_empty).name, "enc_empty_signed.pdf"
+            )
+
+    async def test_020_wrong_password_keeps_dialog_open(self):
+        app = SignPdfUiApp()
+        async with app.run_test(size=(120, 40)) as pilot:
+            await self._select_file(app, pilot, self.enc_pw)
+            self.assertIsInstance(app.screen, EncryptedPdfModal)
+
+            app.screen.query_one("#pdf_pw", Input).value = "nope"
+            await pilot.click("#unlock")
+            for _ in range(3):
+                await pilot.pause()
+
+            self.assertIsInstance(app.screen, EncryptedPdfModal, "wrong password must not proceed")
+            status = str(app.screen.query_one("#status", Static).renderable)
+            self.assertIn("Wrong password", status)
+            self.assertEqual(app.screen.query_one("#pdf_pw", Input).value, "")
+
+            # Retrying with the correct password works.
+            app.screen.query_one("#pdf_pw", Input).value = "s3cret"
+            await pilot.click("#unlock")
+            for _ in range(4):
+                await pilot.pause()
+            self.assertIsInstance(app.screen, SelectModeScreen)
+            self.assertIn(self.enc_pw, app.wizard.decrypted)
+
+    async def test_030_cancel_aborts_signing(self):
+        app = SignPdfUiApp()
+        async with app.run_test(size=(120, 40)) as pilot:
+            await self._select_file(app, pilot, self.enc_pw)
+            self.assertIsInstance(app.screen, EncryptedPdfModal)
+
+            await pilot.click("#cancel")
+            for _ in range(4):
+                await pilot.pause()
+
+            self.assertIsInstance(app.screen, SelectFilesScreen, "cancel must stay in step 1")
+            self.assertEqual(app.wizard.decrypted, {})
+            status = str(app.screen.query_one("#status", Static).renderable)
+            self.assertIn("password-protected", status)
+
+    async def test_040_plain_pdf_skips_dialog(self):
+        """Unencrypted files must go straight to step 2 (no extra prompt)."""
+        app = SignPdfUiApp()
+        plain = paths.fixture_path("demo-form-with-sign-fields.pdf")
+        async with app.run_test(size=(120, 40)) as pilot:
+            await self._select_file(app, pilot, plain)
+            self.assertIsInstance(app.screen, SelectModeScreen)
+            self.assertEqual(app.wizard.decrypted, {})
+
+    async def test_050_temporary_copy_is_deleted(self):
+        """Leaving the wizard must remove the decrypted plaintext copy."""
+        app = SignPdfUiApp()
+        async with app.run_test(size=(120, 40)) as pilot:
+            await self._select_file(app, pilot, self.enc_empty)
+            await pilot.press("enter")
+            for _ in range(4):
+                await pilot.pause()
+            copy = app.wizard.decrypted[self.enc_empty]
+            self.assertTrue(copy.is_file())
+        # app.run_test() exits -> on_unmount cleans up
+        self.assertFalse(copy.exists(), "temporary decrypted copy leaked")
+        self.assertFalse(copy.parent.exists(), "temporary directory leaked")
+
+    async def test_060_field_list_uses_decrypted_copy(self):
+        """PickFieldScreen must list the fields of the unlocked copy, not fail."""
+        app = SignPdfUiApp()
+        async with app.run_test(size=(120, 40)) as pilot:
+            await self._select_file(app, pilot, self.enc_empty)
+            await pilot.press("enter")
+            for _ in range(4):
+                await pilot.pause()
+
+            await app.push_screen(PickFieldScreen())
+            for _ in range(3):
+                await pilot.pause()
+            names = [
+                str(item.query_one(Label).renderable)
+                for item in app.query_one("#fields", ListView).children
+            ]
+            self.assertIn("Person3", names, f"expected fields from the unlocked copy, got {names}")
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -321,6 +322,105 @@ def expand_pdf_patterns(patterns: Iterable[str]) -> List[Path]:
 
 def is_wrong_password_error(stderr: str) -> bool:
     return "Could not load key material from PKCS#12 file" in stderr
+
+
+# ---------------------------------------------------------------------------
+# Encrypted (password-protected) PDFs
+# ---------------------------------------------------------------------------
+
+
+# pyhanko refuses to touch an encrypted PDF and reports this on stderr. Seen
+# both when listing signature fields and when signing.
+_ENCRYPTION_ERROR_MARKERS = (
+    "No key available to decrypt",
+    "please authenticate first",
+    "Failed to read PDF file: file is encrypted",
+)
+
+
+def is_encryption_error(stderr: str) -> bool:
+    """True if a pyhanko failure was caused by an encrypted input PDF."""
+
+    return any(marker in stderr for marker in _ENCRYPTION_ERROR_MARKERS)
+
+
+def is_encrypted_pdf(pdf_file: Path) -> bool:
+    """True if the PDF carries an /Encrypt dictionary.
+
+    Many PDFs produced by public administration software are encrypted with an
+    *empty* user password: readable in every viewer, but pyhanko still refuses
+    them. Unparseable files return False so the regular error path stays in
+    charge of reporting the real problem.
+    """
+
+    # Imported lazily: pulling in pyhanko costs ~0.3 s of TUI start-up time.
+    from pyhanko.pdf_utils.reader import PdfFileReader
+
+    try:
+        with pdf_file.open("rb") as fh:
+            return bool(PdfFileReader(fh, strict=False).encrypted)
+    except Exception:  # noqa: BLE001 - not a readable PDF; let callers fail later
+        return False
+
+
+def check_pdf_password(pdf_file: Path, password: str) -> bool:
+    """True if `password` (possibly the empty string) unlocks the PDF."""
+
+    from pyhanko.pdf_utils.crypt import AuthStatus
+    from pyhanko.pdf_utils.reader import PdfFileReader
+
+    try:
+        with pdf_file.open("rb") as fh:
+            reader = PdfFileReader(fh, strict=False)
+            if not reader.encrypted:
+                return True
+            return reader.decrypt(password).status != AuthStatus.FAILED
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def decrypt_pdf(pdf_file: Path, password: str, target: Path) -> Path:
+    """Write a decrypted copy of `pdf_file` to `target` and return it.
+
+    Raises ValueError if the password is rejected.
+    """
+
+    from pyhanko.pdf_utils.crypt import AuthStatus
+    from pyhanko.pdf_utils.reader import PdfFileReader
+    from pyhanko.pdf_utils.writer import copy_into_new_writer
+
+    with pdf_file.open("rb") as fh:
+        reader = PdfFileReader(fh, strict=False)
+        if reader.encrypted and reader.decrypt(password).status == AuthStatus.FAILED:
+            raise ValueError(f"Wrong password for {pdf_file}")
+        writer = copy_into_new_writer(reader)
+        # Create with owner-only permissions: the plaintext copy is a secret.
+        fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as out:
+            writer.write(out)
+    return target
+
+
+def make_decrypted_copy(pdf_file: Path, password: str, target_dir: Optional[Path] = None) -> Path:
+    """Create a temporary decrypted copy of `pdf_file`.
+
+    The copy keeps the original file name (so commands shown to the user stay
+    recognizable) inside a fresh 0700 directory. Callers are responsible for
+    removing that directory again, see `cleanup_decrypted_copy`.
+    """
+
+    if target_dir is None:
+        target_dir = Path(tempfile.mkdtemp(prefix="signpdf-decrypted-"))
+    return decrypt_pdf(pdf_file, password, target_dir / pdf_file.name)
+
+
+def cleanup_decrypted_copy(copy: Path) -> None:
+    """Remove a temporary copy created by make_decrypted_copy (and its directory)."""
+
+    parent = copy.parent
+    copy.unlink(missing_ok=True)
+    if parent.name.startswith("signpdf-decrypted-"):
+        shutil.rmtree(parent, ignore_errors=True)
 
 
 def cmd_demo() -> Path:
