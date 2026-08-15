@@ -12,8 +12,21 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+from textual.widgets import Input, Label, ListView, Static
 
 from signpdf_ui import core, paths
+from signpdf_ui.tui import (
+    ConfirmScreen,
+    EncryptedPdfModal,
+    PasswordModal,
+    PickCertScreen,
+    PickFieldScreen,
+    SelectModeScreen,
+    SignPdfUiApp,
+    SignResultScreen,
+)
 
 from .helpers import make_encrypted_pdf
 
@@ -213,6 +226,107 @@ class TestEncryptedPdfE2E(_SignE2EMixin, unittest.TestCase):
             self.assertTrue(out.is_file())
         finally:
             core.cleanup_decrypted_copy(copy)
+
+
+@unittest.skipUnless(_pyhanko_available_or_fail(), "pyhanko not on PATH")
+class TestEncryptedPdfWizardE2E(unittest.IsolatedAsyncioTestCase):
+    """Drive the whole wizard in the TUI: encrypted input -> unlock -> signed file.
+
+    The other e2e cases call core directly; this one clicks through every
+    screen, so it also covers the wiring between them (source_for, output
+    naming, the warning texts and the cleanup on leaving the wizard).
+    """
+
+    def setUp(self):
+        self._tmp = Path(tempfile.mkdtemp())
+        self._config_dir = self._tmp / "config"
+        core.init_config(target_dir=self._config_dir)
+        self._cfg = core.load_ui_config(self._config_dir / "signpdf-ui.yml")
+        self._enc = make_encrypted_pdf(
+            FIXTURES / "demo-form-with-sign-fields.pdf",
+            self._tmp / "protected.pdf",
+            user_password="",
+        )
+
+    def tearDown(self):
+        shutil.rmtree(self._tmp, ignore_errors=True)
+
+    async def _settle(self, pilot, n: int = 4):
+        for _ in range(n):
+            await pilot.pause()
+
+    async def test_010_sign_encrypted_pdf_through_the_wizard(self):
+        app = SignPdfUiApp(initial_files=[self._enc])
+        with patch("signpdf_ui.tui._load_config_or_none", return_value=self._cfg):
+            async with app.run_test(size=(120, 40)) as pilot:
+                await self._settle(pilot)
+
+                # Step 1.5 — unlock dialog (empty password is pre-filled)
+                self.assertIsInstance(app.screen, EncryptedPdfModal)
+                await pilot.press("enter")
+                await self._settle(pilot)
+
+                # Step 2 — signing mode
+                self.assertIsInstance(app.screen, SelectModeScreen)
+                await pilot.click("#mode_field")
+                await self._settle(pilot)
+
+                # Step 3 — field list, read from the decrypted copy
+                self.assertIsInstance(app.screen, PickFieldScreen)
+                names = [
+                    str(item.query_one(Label).renderable)
+                    for item in app.query_one("#fields", ListView).children
+                ]
+                self.assertIn("Person1", names, f"no fields listed, got {names}")
+                await pilot.click("#use")
+                await self._settle(pilot)
+
+                # Step 4 — certificate
+                self.assertIsInstance(app.screen, PickCertScreen)
+                app.screen.query_one("#cert", Input).value = str(TEST_CERT)
+                await pilot.click("#next")
+                await self._settle(pilot)
+
+                # Confirm — must warn about the lost password protection and
+                # must sign the decrypted copy while naming the output after
+                # the original file.
+                self.assertIsInstance(app.screen, ConfirmScreen)
+                confirm_text = " ".join(str(s.renderable) for s in app.screen.query(Static))
+                self.assertIn("password-protected", confirm_text)
+                cmd = app.screen._cmds[0]
+                self.assertEqual(cmd[-3], str(app.wizard.decrypted[self._enc].resolve()))
+                self.assertEqual(cmd[-2], str((self._tmp / "protected_signed.pdf").resolve()))
+
+                await pilot.click("#sign")
+                await self._settle(pilot)
+
+                # Certificate password prompt -> actually runs pyhanko
+                self.assertIsInstance(app.screen, PasswordModal)
+                app.screen.query_one("#pw", Input).value = TEST_CERT_PASSWORD
+                await pilot.click("#submit")
+                await self._settle(pilot, 8)
+
+                self.assertIsInstance(
+                    app.screen, SignResultScreen, f"expected the result screen, got {app.screen}"
+                )
+                returncodes = [rc for _, _, rc, _ in app.screen._results]
+                stderrs = [err for _, _, _, err in app.screen._results]
+                self.assertEqual(returncodes, [0], f"signing failed: {stderrs}")
+
+                out = self._tmp / "protected_signed.pdf"
+                self.assertTrue(out.is_file(), "signed output missing")
+                self.assertFalse(core.is_encrypted_pdf(out))
+                result_text = " ".join(str(s.renderable) for s in app.screen.query(Static))
+                self.assertIn("Reminder", result_text, "missing hint about the unprotected output")
+
+                # The original stays untouched and encrypted.
+                self.assertTrue(core.is_encrypted_pdf(self._enc))
+
+                copy = app.wizard.decrypted[self._enc]
+                await pilot.click("#done")
+                await self._settle(pilot)
+                self.assertEqual(app.wizard.decrypted, {})
+                self.assertFalse(copy.exists(), "temporary decrypted copy leaked")
 
 
 @unittest.skipUnless(_pyhanko_available_or_fail(), "pyhanko not on PATH")
