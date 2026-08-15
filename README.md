@@ -91,6 +91,8 @@ pyhanko refuses to touch encrypted PDFs and aborts with
 This also affects files that open in any viewer without asking, because they use an
 **empty** user password — a common artifact of document workflows in public administration.
 
+![screenshot: unlock dialog for a password-protected PDF](docs/img/screenshot-encrypted-pdf.png)
+
 signpdf-ui detects this right after file selection and offers to unlock the file:
 
 - If the empty password works, the dialog says so and a single **Unlock** press is enough.
