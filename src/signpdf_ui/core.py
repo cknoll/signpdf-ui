@@ -242,6 +242,10 @@ def parse_field_list(output: str) -> List[str]:
     pyhanko prints one line per field, formatted as ``NAME:STATUS`` (e.g.
     ``Person1:EMPTY``). We keep only the name part. Empty / comment lines are
     dropped so we are robust against future output decorations.
+
+    Field names may themselves contain colons (German gender-neutral forms like
+    ``Unterschrift Antragsteller:in``), so only a known status after the *last*
+    colon is stripped.
     """
 
     fields: List[str] = []
@@ -249,11 +253,17 @@ def parse_field_list(output: str) -> List[str]:
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
-        # Strip ":STATUS" suffix if present.
-        name = line.split(":", 1)[0].strip()
+        name, sep, status = line.rpartition(":")
+        if not (sep and status in _FIELD_STATUSES):
+            name = line
+        name = name.strip()
         if name:
             fields.append(name)
     return fields
+
+
+# Status values printed by `pyhanko sign list` (pyhanko/cli/commands/fields.py).
+_FIELD_STATUSES = ("EMPTY", "FILLED")
 
 
 # ---------------------------------------------------------------------------
@@ -322,6 +332,32 @@ def expand_pdf_patterns(patterns: Iterable[str]) -> List[Path]:
 
 def is_wrong_password_error(stderr: str) -> bool:
     return "Could not load key material from PKCS#12 file" in stderr
+
+
+# Noise on stderr caused by feeding the passphrase via stdin without a tty:
+# Python's getpass warns that it cannot hide the input, and the prompt itself
+# ends up on stderr too. None of it is relevant to the user.
+_GETPASS_NOISE = (
+    "GetPassWarning: Can not control echo on the terminal.",
+    "passwd = fallback_getpass(prompt, stream)",
+    "Warning: Password input may be echoed.",
+)
+_PASSPHRASE_PROMPT = "PKCS#12 passphrase:"
+
+
+def clean_sign_stderr(stderr: str) -> str:
+    """Strip getpass warnings and the passphrase prompt from pyhanko's stderr."""
+
+    lines: List[str] = []
+    for line in stderr.splitlines():
+        if any(noise in line for noise in _GETPASS_NOISE):
+            continue
+        if line.startswith(_PASSPHRASE_PROMPT):
+            # The prompt has no trailing newline, so an error may follow on the same line.
+            line = line[len(_PASSPHRASE_PROMPT):].strip()
+        if line.strip():
+            lines.append(line)
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------

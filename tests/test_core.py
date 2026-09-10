@@ -111,6 +111,48 @@ class TestParseFieldList(unittest.TestCase):
             ["Person1", "Person2", "Person3"],
         )
 
+    def test_050_colon_inside_field_name(self):
+        # Real-world form (TU Dresden travel expense form) with gender-neutral names.
+        out = (
+            "Unterschrift Antragsteller:in:EMPTY\n"
+            "Unterschrift Vorgesetzte:r:FILLED\n"
+            "Signature2:EMPTY\n"
+        )
+        self.assertEqual(
+            core.parse_field_list(out),
+            ["Unterschrift Antragsteller:in", "Unterschrift Vorgesetzte:r", "Signature2"],
+        )
+
+    def test_060_unknown_suffix_is_kept(self):
+        self.assertEqual(core.parse_field_list("Vorgesetzte:r\n"), ["Vorgesetzte:r"])
+
+
+class TestCleanSignStderr(unittest.TestCase):
+    # Real stderr of a failing `pyhanko sign addsig` run from the TUI (passphrase via stdin, no tty).
+    STDERR = (
+        "/home/ck/miniconda3/lib/python3.11/getpass.py:91: GetPassWarning: "
+        "Can not control echo on the terminal.\n"
+        "  passwd = fallback_getpass(prompt, stream)\n"
+        "Warning: Password input may be echoed.\n"
+        "PKCS#12 passphrase: \n"
+        "Error: You seem to be trying to create a visible signature, but the field 'X' does not exist\n"
+    )
+
+    def test_010_getpass_noise_removed(self):
+        self.assertEqual(
+            core.clean_sign_stderr(self.STDERR),
+            "Error: You seem to be trying to create a visible signature, but the field 'X' does not exist",
+        )
+
+    def test_020_error_on_prompt_line_kept(self):
+        self.assertEqual(
+            core.clean_sign_stderr("PKCS#12 passphrase: Error: boom\n"),
+            "Error: boom",
+        )
+
+    def test_030_plain_stderr_unchanged(self):
+        self.assertEqual(core.clean_sign_stderr("Error: a\nError: b\n"), "Error: a\nError: b")
+
 
 class TestRectExtraction(unittest.TestCase):
     def test_010_integers_and_floats(self):

@@ -1019,7 +1019,7 @@ class SignResultScreen(Screen):
             icon = "✓" if rc == 0 else "✗"
             lines.append(f"  {icon} {in_f.name} → {out_f.name}")
             if rc != 0:
-                for line in (stderr or "").strip().splitlines()[:4]:
+                for line in core.clean_sign_stderr(stderr or "").splitlines()[:4]:
                     lines.append(f"      {line}")
         decrypt_note = (
             [
