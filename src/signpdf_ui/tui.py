@@ -185,16 +185,53 @@ class WizardState:
         self.cert: Optional[Path] = None
         # original path -> temporary decrypted copy (only for encrypted inputs)
         self.decrypted: dict = {}
+        # geometry mode: rect annotation to delete before signing (None = keep it)
+        self.remove_rect: Optional[core.RectAnnotation] = None
+        # original path -> temporary copy without remove_rect
+        self.stripped: dict = {}
+        # files in which remove_rect was not found (signed unchanged)
+        self.rect_missing: List[Path] = []
+
+    def unlocked(self, file: Path) -> Path:
+        """The readable version of `file`: the decrypted copy if there is one."""
+        return self.decrypted.get(file, file)
 
     def source_for(self, file: Path) -> Path:
-        """The file pyhanko should actually read: the decrypted copy if there is one."""
-        return self.decrypted.get(file, file)
+        """The file pyhanko should actually sign (rect removed, decrypted)."""
+        return self.stripped.get(file) or self.unlocked(file)
+
+    def prepare_rect_removal(self) -> None:
+        """(Re)create the copies without `remove_rect` that pyhanko will sign."""
+        self.cleanup_stripped()
+        self.rect_missing = []
+        if self.mode != "geometry" or self.remove_rect is None:
+            return
+        for f in self.files:
+            try:
+                copy = core.make_stripped_copy(self.unlocked(f), self.remove_rect)
+            except Exception:  # noqa: BLE001 - unreadable PDF; signing reports the real error
+                copy = None
+            if copy is None:
+                self.rect_missing.append(f)
+            else:
+                self.stripped[f] = copy
 
     def cleanup_decrypted(self) -> None:
         """Delete all temporary decrypted copies."""
         for copy in self.decrypted.values():
-            core.cleanup_decrypted_copy(copy)
+            core.cleanup_temp_copy(copy)
         self.decrypted = {}
+
+    def cleanup_stripped(self) -> None:
+        """Delete all temporary copies without the removed rect."""
+        for copy in self.stripped.values():
+            core.cleanup_temp_copy(copy)
+        self.stripped = {}
+
+    def cleanup(self) -> None:
+        """Delete all temporary copies."""
+        self.cleanup_stripped()
+        self.cleanup_decrypted()
 
 
 class SelectFilesScreen(Screen):
@@ -368,7 +405,7 @@ class PickFieldScreen(Screen):
         hint.update(f"Fields detected in: {first}")
         lv: ListView = self.query_one("#fields", ListView)
         try:
-            for name in core.list_fields(wiz.source_for(first)):
+            for name in core.list_fields(wiz.unlocked(first)):
                 lv.append(ListItem(Label(name)))
             if lv.children:
                 lv.index = 0
@@ -405,22 +442,28 @@ class PickGeometryScreen(Screen):
 
     BINDINGS = [*_BACK_LR]
 
+    DEFAULT_FIELD_SPEC = "1/320,750,470,825/MY_CUSTOM_FIELD"  # 150x75pt
+
     def __init__(self) -> None:
         super().__init__()
         self._okular_temp: Optional[Path] = None
-        self._original_rects: List[str] = []
+        # rect annotations of the (first) input file, in list order
+        self._rects: List[core.RectAnnotation] = []
+        self._rect_labels: List[Label] = []
+        # snapshot taken before Okular opens, to detect the newly drawn rect
+        self._original_rects: List[core.RectAnnotation] = []
 
     def compose(self) -> ComposeResult:
-        default_field_spec = "1/320,750,470,825/MY_CUSTOM_FIELD" # 150x75pt
         yield Header()
         yield Vertical(
             Static("[b]Step 3/4 — Signature placement[/b]\n"),
-            Static(f"Format: PAGE/X1,Y1,X2,Y2/NAME — e.g. `{default_field_spec}`.\n"),
+            Static(f"Format: PAGE/X1,Y1,X2,Y2/NAME — e.g. `{self.DEFAULT_FIELD_SPEC}`.\n"),
             Label("Manually specify field (or just use the default):"),
-            Input(value=default_field_spec, id="field"),
+            Input(value=self.DEFAULT_FIELD_SPEC, id="field"),
             Button("Open copy in Okular to draw rect", id="okular_open"),
             Static("", id="rect_hint"),
             ListView(id="rects"),
+            Checkbox("Delete this rect before signing", value=True, id="delete_rect"),
             Horizontal(
                 Button("Use this area  [↵ Enter]", id="use", variant="primary"),
                 Button("Back (Alt+←)", id="back"),
@@ -433,24 +476,47 @@ class PickGeometryScreen(Screen):
         wiz: WizardState = self.app.wizard  # type: ignore[attr-defined]
         files: List[Path] = wiz.files
         try:
-            rects = core.extract_rects(wiz.source_for(files[0]))
-            self._original_rects = rects
-            lv: ListView = self.query_one("#rects", ListView)
-            for rect in rects:
-                lv.append(ListItem(Label(rect)))
-
-            # mention file name
-            basename = files[0].name
-            if rects:
-                self.query_one("#rect_hint", Static).update(
-                    f"{len(rects)} rect(s) found in {basename} — pick one:"
-                )
-            else:
-                self.query_one("#rect_hint", Static).update(
-                    f"No rects found {basename} — open Okular to draw one."
-                )
+            rects = core.find_rect_annotations(wiz.unlocked(files[0]))
         except Exception as exc:  # noqa: BLE001
+            rects = []
             self.query_one("#status", Static).update(f"Error reading rects: {exc}")
+        self._rects = rects
+        # Kept here because the list items are not mounted (queryable) yet.
+        self._rect_labels = [Label(rect.label()) for rect in rects]
+        lv: ListView = self.query_one("#rects", ListView)
+        for label in self._rect_labels:
+            lv.append(ListItem(label))
+        self.query_one("#delete_rect", Checkbox).display = bool(rects)
+
+        # mention file name
+        basename = files[0].name
+        if rects:
+            self.query_one("#rect_hint", Static).update(
+                f"{len(rects)} rect(s) found in {basename} — pick one:"
+            )
+            self.query_one("#field", Input).value = rects[0].field_spec()
+        else:
+            self.query_one("#rect_hint", Static).update(
+                f"No rects found in {basename} — open Okular to draw one."
+            )
+        self._refresh_selection()
+
+    def _selected_index(self) -> Optional[int]:
+        """Index of the listed rect whose page and box are currently in the field spec."""
+        spec_rect = core.rect_from_field_spec(self.query_one("#field", Input).value)
+        return next((i for i, r in enumerate(self._rects) if r == spec_rect), None)
+
+    def _refresh_selection(self) -> None:
+        """Mark the rect taken over into the field spec with "(selected)"."""
+        selected = self._selected_index()
+        for i, (rect, label) in enumerate(zip(self._rects, self._rect_labels)):
+            suffix = " (selected)" if i == selected else ""
+            label.update(rect.label() + suffix)
+        self.query_one("#delete_rect", Checkbox).disabled = selected is None
+
+    @on(Input.Changed, "#field")
+    def _field_changed(self) -> None:
+        self._refresh_selection()
 
     @on(Button.Pressed, "#back")
     def _back(self) -> None:
@@ -459,9 +525,9 @@ class PickGeometryScreen(Screen):
     @on(Button.Pressed, "#okular_open")
     def _okular_open(self) -> None:
         wiz: WizardState = self.app.wizard  # type: ignore[attr-defined]
-        source = wiz.source_for(wiz.files[0])
+        source = wiz.unlocked(wiz.files[0])
         try:
-            self._original_rects = core.extract_rects(source)
+            self._original_rects = core.find_rect_annotations(source)
         except Exception:
             self._original_rects = []
         fd, tmp_str = tempfile.mkstemp(suffix=".pdf", prefix="signpdf-rect-")
@@ -484,7 +550,7 @@ class PickGeometryScreen(Screen):
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            copy_rects = core.extract_rects(self._okular_temp)
+            copy_rects = core.find_rect_annotations(self._okular_temp)
             new_rects = [r for r in copy_rects if r not in self._original_rects]
         except Exception as exc:  # noqa: BLE001
             self.app.call_from_thread(self._set_status, f"Error: {exc}")
@@ -494,7 +560,7 @@ class PickGeometryScreen(Screen):
     def _set_status(self, msg: str) -> None:
         self.query_one("#status", Static).update(msg)
 
-    def _handle_okular_result(self, new_rects: List[str]) -> None:
+    def _handle_okular_result(self, new_rects: List[core.RectAnnotation]) -> None:
         status: Static = self.query_one("#status", Static)
         if not new_rects:
             status.update(
@@ -508,15 +574,16 @@ class PickGeometryScreen(Screen):
             )
             return
         rect = new_rects[0]
-        self.query_one("#field", Input).value = f"1/{rect}/X1"
-        status.update(f"Imported: {rect}  (edit page number or field name above if needed)")
+        self.query_one("#field", Input).value = rect.field_spec()
+        status.update(f"Imported: {rect.label()}  (edit field name above if needed)")
         self.query_one("#use", Button).focus()
 
     @on(ListView.Selected, "#rects")
     def _rect_selected(self, event: ListView.Selected) -> None:
-        label = event.item.query_one(Label)
-        rect = str(label.renderable)
-        self.query_one("#field", Input).value = f"1/{rect}/X1"
+        index = event.list_view.index
+        if index is None or index >= len(self._rects):
+            return
+        self.query_one("#field", Input).value = self._rects[index].field_spec()
         self.query_one("#use", Button).focus()
 
     @on(Input.Submitted, "#field")
@@ -528,7 +595,11 @@ class PickGeometryScreen(Screen):
                 "Spec must be PAGE/X1,Y1,X2,Y2/NAME (two slashes)."
             )
             return
-        self.app.wizard.field = spec  # type: ignore[attr-defined]
+        wiz: WizardState = self.app.wizard  # type: ignore[attr-defined]
+        wiz.field = spec
+        selected = self._selected_index()
+        delete = self.query_one("#delete_rect", Checkbox).value
+        wiz.remove_rect = self._rects[selected] if selected is not None and delete else None
         self.app.push_screen(PickCertScreen())
 
 
@@ -833,6 +904,8 @@ class ConfirmScreen(Screen):
 
     def compose(self) -> ComposeResult:
         wiz: WizardState = self.app.wizard  # type: ignore[attr-defined]
+        # Done here (not in on_mount) so the summary below can report the result.
+        wiz.prepare_rect_removal()
         cert_name = wiz.cert.name if wiz.cert else "(none)"
         if wiz.mode == "field":
             signing_method = "Signature field in PDF"
@@ -844,6 +917,11 @@ class ConfirmScreen(Screen):
                 f"page {parts[0]}, area {parts[1]} (label: {parts[2]})"
                 if len(parts) == 3 else wiz.field
             )
+        if wiz.remove_rect is not None:
+            location += f"\nDelete rect:    {wiz.remove_rect.label()}"
+            if wiz.rect_missing:
+                missing = ", ".join(f.name for f in wiz.rect_missing)
+                location += f"\n                (not found in {missing} — signed unchanged)"
         files_preview = "\n".join(f"  • {f.name} → {core.output_path_for(f).name}" for f in wiz.files[:10])
         if len(wiz.files) > 10:
             files_preview += f"\n  … and {len(wiz.files) - 10} more"
@@ -983,6 +1061,7 @@ class ConfirmScreen(Screen):
             # up-front check in unlock_encrypted_files did not flag it.
             def _after_unlock(ok: bool) -> None:
                 if ok:
+                    wiz.prepare_rect_removal()  # now from the decrypted copies
                     self._on_password(password, _encryption_retry=True)
                 else:
                     self.app.push_screen(SignResultScreen(results=results))
@@ -1014,10 +1093,13 @@ class SignResultScreen(Screen):
         ]
 
     def compose(self) -> ComposeResult:
+        rect_missing = self.app.wizard.rect_missing  # type: ignore[attr-defined]
         lines = []
         for in_f, out_f, rc, stderr in self._results:
             icon = "✓" if rc == 0 else "✗"
             lines.append(f"  {icon} {in_f.name} → {out_f.name}")
+            if in_f in rect_missing:
+                lines.append("      (rect to delete not found — left unchanged)")
             if rc != 0:
                 for line in core.clean_sign_stderr(stderr or "").splitlines()[:4]:
                     lines.append(f"      {line}")
@@ -1046,8 +1128,8 @@ class SignResultScreen(Screen):
 
     @on(Button.Pressed, "#done")
     def action_done(self) -> None:
-        # Leaving the wizard: drop the temporary plaintext copies.
-        self.app.wizard.cleanup_decrypted()  # type: ignore[attr-defined]
+        # Leaving the wizard: drop the temporary (plaintext) copies.
+        self.app.wizard.cleanup()  # type: ignore[attr-defined]
         # screen_stack[0] is Textual's blank base Screen; [1] is MainMenu.
         while len(self.app.screen_stack) > 2:
             self.app.pop_screen()
@@ -1134,6 +1216,11 @@ class SignPdfUiApp(App):
     SelectFilesScreen #file_list {
         height: 5;
     }
+    /* shrink to the few rects usually found, leaving room for the buttons below */
+    PickGeometryScreen #rects {
+        height: auto;
+        max-height: 10;
+    }
     RichLog {
         height: 12;
         border: solid $accent;
@@ -1219,8 +1306,8 @@ class SignPdfUiApp(App):
             )
 
     def on_unmount(self) -> None:
-        # Safety net: never leave plaintext copies behind, even on Ctrl+q.
-        self.wizard.cleanup_decrypted()
+        # Safety net: never leave (plaintext) copies behind, even on Ctrl+q.
+        self.wizard.cleanup()
 
     def unlock_encrypted_files(self, files: List[Path], on_done) -> None:
         """Make sure every file in `files` is readable by pyhanko, then call on_done(ok).

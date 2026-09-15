@@ -120,6 +120,19 @@ class TestSignE2E(_SignE2EMixin, unittest.TestCase):
         self.assertTrue(out.is_file())
         self.assertGreater(out.stat().st_size, 0)
 
+    def test_025_sign_by_geometry_with_rect_removed(self):
+        src = FIXTURES / "demo-form-raw-with-rects.pdf"
+        rect = core.find_rect_annotations(src)[1]
+        copy = core.make_stripped_copy(src, rect)
+        try:
+            out = self._sign_in_place(copy, field=rect.field_spec())
+            remaining = core.find_rect_annotations(out)
+            self.assertEqual(len(remaining), 2)
+            self.assertNotIn(rect, remaining)
+            self.assertIn("X1", core.list_fields(out))
+        finally:
+            core.cleanup_temp_copy(copy)
+
     def test_030_wrong_password_not_file_not_found(self):
         """Wrong password must yield a password error, not 'file does not exist'.
 
@@ -211,7 +224,7 @@ class TestEncryptedPdfE2E(_SignE2EMixin, unittest.TestCase):
                 core.is_encrypted_pdf(out), "signed output is no longer password-protected"
             )
         finally:
-            core.cleanup_decrypted_copy(copy)
+            core.cleanup_temp_copy(copy)
         self.assertFalse(copy.exists(), "the temporary decrypted copy must be deleted")
 
     def test_030_sign_after_decrypting_real_password(self):
@@ -225,7 +238,7 @@ class TestEncryptedPdfE2E(_SignE2EMixin, unittest.TestCase):
             out = self._sign_in_place(copy, field="Person1")
             self.assertTrue(out.is_file())
         finally:
-            core.cleanup_decrypted_copy(copy)
+            core.cleanup_temp_copy(copy)
 
 
 @unittest.skipUnless(_pyhanko_available_or_fail(), "pyhanko not on PATH")

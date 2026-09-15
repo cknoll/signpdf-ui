@@ -73,14 +73,18 @@ Main menu entries:
 
 ### Defining the signature area visually with Okular
 
-When you choose **"Place the signature in a custom area"**, the UI automatically extracts any existing rect annotations from the file and lists them for you to pick. If none are present (or you want a new one):
+When you choose **"Place the signature in a custom area"**, the UI automatically extracts any existing rectangle annotations from the file and lists them together with their page number. The first one is preselected: its page and coordinates are taken over into the field spec and it is marked with `(selected)` — pick another one from the list to change that.
+
+By default the selected rectangle is deleted before signing (checkbox **Delete this rect before signing**), so it does not show up in the signed output. The deletion happens in a temporary copy; the original file is never modified. When signing several files, the rectangle is removed from every file that contains an identical one (same page and coordinates); the others are signed unchanged.
+
+If no rectangle is present (or you want a new one):
 
 1. Click **"Open copy in Okular to draw rect"**.
    A temporary copy of the PDF opens in Okular — the original file is never touched.
 2. In Okular, select the **Rectangle annotation tool** (1. Activate annotation toolbar from *Tools* menu or press (F6); 2. Select Rectangle (hidden inside the Arrow-dropdown) or press Alt + 0).
 3. Draw a rectangle over the desired signature area, **save** with **Ctrl+S**, then **close Okular**.
    The UI reads the temp file automatically and imports the new rectangle.
-4. Adjust the page number (before the `/` character) if needed, then proceed.
+4. The page number is detected automatically; adjust the field name if needed, then proceed.
 
 > **Note:** Save with **Ctrl+S** in Okular (not the sidecar `.okular` format). Draw exactly one rectangle — the UI will complain otherwise.
 

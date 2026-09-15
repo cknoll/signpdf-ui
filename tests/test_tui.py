@@ -29,7 +29,7 @@ from signpdf_ui.tui import (
     SignPdfUiApp,
 )
 
-from .helpers import make_encrypted_pdf
+from .helpers import add_page_with_rect, make_encrypted_pdf
 
 
 class TestPickGeometryWorker(unittest.TestCase):
@@ -164,6 +164,144 @@ class TestPickFieldScreenEnter(unittest.IsolatedAsyncioTestCase):
                 PickCertScreen,
                 "Enter on a field list item must push PickCertScreen",
             )
+
+
+class TestPickGeometryScreen(unittest.IsolatedAsyncioTestCase):
+    """Rect list: page numbers, preselection, "(selected)" marker, delete-before-signing."""
+
+    RECTS_PDF = paths.fixture_path("demo-form-raw-with-rects.pdf")
+    RAW_PDF = paths.fixture_path("demo-form-raw.pdf")
+
+    def setUp(self):
+        self._tmp = Path(tempfile.mkdtemp())
+        core.init_config(target_dir=self._tmp / "config")
+        self._cfg = core.load_ui_config(self._tmp / "config" / "signpdf-ui.yml")
+
+    def tearDown(self):
+        shutil.rmtree(self._tmp, ignore_errors=True)
+
+    def _app(self, *files: Path) -> SignPdfUiApp:
+        app = SignPdfUiApp()
+        app.wizard.files = list(files)
+        app.wizard.mode = "geometry"
+        app.wizard.cert = paths.fixture_path("test_identity.p12")
+        return app
+
+    async def _open(self, app, pilot):
+        await app.push_screen(PickGeometryScreen())
+        for _ in range(3):
+            await pilot.pause()
+
+    @staticmethod
+    def _labels(app):
+        return [str(item.query_one(Label).renderable) for item in app.query_one("#rects", ListView).children]
+
+    async def test_010_first_rect_is_preselected(self):
+        app = self._app(self.RECTS_PDF)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await self._open(app, pilot)
+            self.assertEqual(app.query_one("#field", Input).value, "1/57,697,130,727/X1")
+            self.assertEqual(
+                self._labels(app),
+                [
+                    "57,697,130,727 (p. 1) (selected)",
+                    "221,697,312,726 (p. 1)",
+                    "392,698,476,724 (p. 1)",
+                ],
+            )
+            checkbox = app.query_one("#delete_rect", Checkbox)
+            self.assertTrue(checkbox.display)
+            self.assertTrue(checkbox.value, "deleting the rect must be the default")
+            self.assertFalse(checkbox.disabled)
+
+    async def test_020_picking_a_rect_moves_the_marker(self):
+        app = self._app(self.RECTS_PDF)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await self._open(app, pilot)
+            app.query_one("#rects", ListView).focus()
+            await pilot.press("down", "enter")
+            await pilot.pause()
+            self.assertEqual(app.query_one("#field", Input).value, "1/221,697,312,726/X1")
+            labels = self._labels(app)
+            self.assertEqual(labels[0], "57,697,130,727 (p. 1)")
+            self.assertEqual(labels[1], "221,697,312,726 (p. 1) (selected)")
+
+    async def test_030_editing_the_box_clears_the_selection(self):
+        app = self._app(self.RECTS_PDF)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await self._open(app, pilot)
+            inp = app.query_one("#field", Input)
+
+            # Renaming the field keeps the rect selected ...
+            inp.value = "1/57,697,130,727/Signature"
+            await pilot.pause()
+            self.assertTrue(self._labels(app)[0].endswith("(selected)"))
+
+            # ... changing its geometry does not.
+            inp.value = "1/10,20,30,40/Signature"
+            await pilot.pause()
+            self.assertFalse(any("(selected)" in label for label in self._labels(app)))
+            self.assertTrue(app.query_one("#delete_rect", Checkbox).disabled)
+
+            await pilot.click("#use")
+            await pilot.pause()
+            self.assertIsInstance(app.screen, PickCertScreen)
+            self.assertIsNone(app.wizard.remove_rect, "an unselected rect must never be deleted")
+
+    async def test_040_page_number_is_taken_over(self):
+        pdf = add_page_with_rect(self.RAW_PDF, self._tmp / "rect-on-page-2.pdf")
+        app = self._app(pdf)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await self._open(app, pilot)
+            self.assertEqual(app.query_one("#field", Input).value, "2/100,200,250,275/X1")
+            self.assertEqual(self._labels(app), ["100,200,250,275 (p. 2) (selected)"])
+
+    async def test_050_no_rects_keeps_the_default(self):
+        app = self._app(self.RAW_PDF)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await self._open(app, pilot)
+            self.assertEqual(app.query_one("#field", Input).value, PickGeometryScreen.DEFAULT_FIELD_SPEC)
+            self.assertFalse(app.query_one("#delete_rect", Checkbox).display)
+
+    async def test_060_selected_rect_is_deleted_before_signing(self):
+        # The second file has no such rect: it must be signed unchanged (and say so).
+        app = self._app(self.RECTS_PDF, self.RAW_PDF)
+        with patch("signpdf_ui.tui._load_config_or_none", return_value=self._cfg):
+            async with app.run_test(size=(120, 40)) as pilot:
+                await self._open(app, pilot)
+                await pilot.click("#use")
+                await pilot.pause()
+                expected = core.RectAnnotation(page=1, box="57,697,130,727")
+                self.assertEqual(app.wizard.remove_rect, expected)
+
+                await app.push_screen(ConfirmScreen())
+                for _ in range(2):
+                    await pilot.pause()
+                copy = app.wizard.source_for(self.RECTS_PDF)
+                self.assertNotEqual(copy, self.RECTS_PDF)
+                self.assertNotIn(expected, core.find_rect_annotations(copy))
+                self.assertEqual(len(core.find_rect_annotations(copy)), 2)
+                self.assertEqual(app.screen._cmds[0][-3], str(copy.resolve()))
+                self.assertEqual(app.wizard.source_for(self.RAW_PDF), self.RAW_PDF)
+                self.assertEqual(app.wizard.rect_missing, [self.RAW_PDF])
+                text = " ".join(str(s.renderable) for s in app.screen.query(Static))
+                self.assertIn("Delete rect:    57,697,130,727 (p. 1)", text)
+                self.assertIn("not found in demo-form-raw.pdf", text)
+            # app.run_test() exits -> on_unmount cleans up
+            self.assertFalse(copy.parent.exists(), "temporary copy without the rect leaked")
+
+    async def test_070_unchecked_box_keeps_the_rect(self):
+        app = self._app(self.RECTS_PDF)
+        with patch("signpdf_ui.tui._load_config_or_none", return_value=self._cfg):
+            async with app.run_test(size=(120, 40)) as pilot:
+                await self._open(app, pilot)
+                app.query_one("#delete_rect", Checkbox).value = False
+                await pilot.click("#use")
+                await pilot.pause()
+                self.assertIsNone(app.wizard.remove_rect)
+                await app.push_screen(ConfirmScreen())
+                await pilot.pause()
+                self.assertEqual(app.wizard.source_for(self.RECTS_PDF), self.RECTS_PDF)
 
 
 class TestMainMenuLayout(unittest.IsolatedAsyncioTestCase):

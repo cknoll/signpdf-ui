@@ -300,6 +300,142 @@ def parse_rects(data: bytes) -> List[str]:
     return results
 
 
+@dataclass(frozen=True)
+class RectAnnotation:
+    """A rectangle annotation (e.g. drawn in Okular) usable as signature box."""
+
+    page: int  # 1-based, as in pyhanko's PAGE/X1,Y1,X2,Y2/NAME field spec
+    box: str  # "x1,y1,x2,y2", rounded to integers
+
+    def field_spec(self, name: str = "X1") -> str:
+        return f"{self.page}/{self.box}/{name}"
+
+    def label(self) -> str:
+        return f"{self.box} (p. {self.page})"
+
+
+def _round_box(coords: Iterable) -> str:
+    return ",".join(str(round(float(c))) for c in coords)
+
+
+def _page_count(reader) -> int:
+    return int(reader.root["/Pages"]["/Count"])
+
+
+def _square_annotations(reader, page_ix: int):
+    """Yield (index in /Annots, annotation dict, box) for each /Square on a page."""
+
+    page_ref, _ = reader.find_page_for_modification(page_ix)
+    page = page_ref.get_object()
+    if "/Annots" not in page:
+        return
+    for i, ref in enumerate(page["/Annots"]):
+        annot = ref.get_object()
+        if annot.get("/Subtype") == "/Square" and "/Rect" in annot:
+            yield i, annot, _round_box(annot["/Rect"])
+
+
+def find_rect_annotations(pdf_file: Path) -> List[RectAnnotation]:
+    """Return all rectangle (/Square) annotations of a PDF, in page order.
+
+    Other annotations with a /Rect (form fields, links, signature widgets) are
+    ignored: only rectangles drawn by the user are meant as signature boxes.
+    """
+
+    from pyhanko.pdf_utils.reader import PdfFileReader
+
+    with pdf_file.open("rb") as fh:
+        reader = PdfFileReader(fh, strict=False)
+        return [
+            RectAnnotation(page=ix + 1, box=box)
+            for ix in range(_page_count(reader))
+            for _, _, box in _square_annotations(reader, ix)
+        ]
+
+
+def rect_from_field_spec(spec: str) -> Optional[RectAnnotation]:
+    """Parse the PAGE/X1,Y1,X2,Y2 part of a geometry field spec (name is ignored).
+
+    Returns None if the spec is malformed.
+    """
+
+    parts = spec.strip().split("/")
+    if len(parts) != 3:
+        return None
+    coords = parts[1].split(",")
+    try:
+        page = int(parts[0])
+        box = _round_box(coords)
+    except ValueError:
+        return None
+    if len(coords) != 4:
+        return None
+    return RectAnnotation(page=page, box=box)
+
+
+def remove_rect_annotation(pdf_file: Path, rect: RectAnnotation, target: Path) -> bool:
+    """Write `pdf_file` without the first /Square matching `rect` to `target`.
+
+    The removal is an incremental update, so everything else (form fields,
+    existing signatures) stays byte-identical. Returns False, writing nothing,
+    if no matching annotation exists.
+    """
+
+    from pyhanko.pdf_utils import generic
+    from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
+
+    with pdf_file.open("rb") as fh:
+        writer = IncrementalPdfFileWriter(fh, strict=False)
+        if not 1 <= rect.page <= _page_count(writer):
+            return False
+        page_ix = rect.page - 1
+        match = next(
+            ((i, annot) for i, annot, box in _square_annotations(writer, page_ix) if box == rect.box),
+            None,
+        )
+        if match is None:
+            return False
+        index, annot = match
+        page_ref, _ = writer.find_page_for_modification(page_ix)
+        page = page_ref.get_object()
+        annots = page["/Annots"]
+        # An attached popup note would be orphaned, so it goes as well.
+        popup = annot.raw_get("/Popup") if "/Popup" in annot else None
+        kept = [
+            ref for i, ref in enumerate(annots)
+            if i != index and not (popup is not None and ref == popup)
+        ]
+        annots.clear()
+        annots.extend(kept)
+        raw = page.raw_get("/Annots")
+        writer.mark_update(raw if isinstance(raw, generic.IndirectObject) else page_ref)
+        # Owner-only permissions: the source may be a decrypted (plaintext) copy.
+        fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as out:
+            writer.write(out)
+    return True
+
+
+def make_stripped_copy(pdf_file: Path, rect: RectAnnotation) -> Optional[Path]:
+    """Create a temporary copy of `pdf_file` without `rect`, or None if it has no such rect.
+
+    Like make_decrypted_copy, the copy keeps the file name and lives in a fresh
+    0700 directory; remove it with `cleanup_temp_copy`.
+    """
+
+    target_dir = Path(tempfile.mkdtemp(prefix="signpdf-stripped-"))
+    target = target_dir / pdf_file.name
+    try:
+        removed = remove_rect_annotation(pdf_file, rect, target)
+    except BaseException:
+        cleanup_temp_copy(target)
+        raise
+    if not removed:
+        cleanup_temp_copy(target)
+        return None
+    return target
+
+
 # ---------------------------------------------------------------------------
 # Misc
 # ---------------------------------------------------------------------------
@@ -442,7 +578,7 @@ def make_decrypted_copy(pdf_file: Path, password: str, target_dir: Optional[Path
 
     The copy keeps the original file name (so commands shown to the user stay
     recognizable) inside a fresh 0700 directory. Callers are responsible for
-    removing that directory again, see `cleanup_decrypted_copy`.
+    removing that directory again, see `cleanup_temp_copy`.
     """
 
     if target_dir is None:
@@ -450,12 +586,16 @@ def make_decrypted_copy(pdf_file: Path, password: str, target_dir: Optional[Path
     return decrypt_pdf(pdf_file, password, target_dir / pdf_file.name)
 
 
-def cleanup_decrypted_copy(copy: Path) -> None:
-    """Remove a temporary copy created by make_decrypted_copy (and its directory)."""
+# Directory prefixes of make_decrypted_copy / make_stripped_copy.
+_TEMP_DIR_PREFIXES = ("signpdf-decrypted-", "signpdf-stripped-")
+
+
+def cleanup_temp_copy(copy: Path) -> None:
+    """Remove a copy created by make_decrypted_copy / make_stripped_copy (and its directory)."""
 
     parent = copy.parent
     copy.unlink(missing_ok=True)
-    if parent.name.startswith("signpdf-decrypted-"):
+    if parent.name.startswith(_TEMP_DIR_PREFIXES):
         shutil.rmtree(parent, ignore_errors=True)
 
 

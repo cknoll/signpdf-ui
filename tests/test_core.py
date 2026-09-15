@@ -13,7 +13,7 @@ from pathlib import Path
 
 from signpdf_ui import core, paths
 
-from .helpers import make_encrypted_pdf
+from .helpers import add_page_with_rect, make_encrypted_pdf
 
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -183,6 +183,82 @@ class TestRectExtraction(unittest.TestCase):
         self.assertIsInstance(result, list)
 
 
+class TestRectAnnotations(unittest.TestCase):
+    RECTS_PDF = FIXTURES / "demo-form-raw-with-rects.pdf"
+    BOXES = ["57,697,130,727", "221,697,312,726", "392,698,476,724"]
+
+    def setUp(self):
+        self._tmp = Path(tempfile.mkdtemp())
+
+    def tearDown(self):
+        shutil.rmtree(self._tmp, ignore_errors=True)
+
+    def test_010_finds_squares_with_page(self):
+        self.assertEqual(
+            core.find_rect_annotations(self.RECTS_PDF),
+            [core.RectAnnotation(page=1, box=box) for box in self.BOXES],
+        )
+
+    def test_020_ignores_form_field_widgets(self):
+        # The widgets of this fixture sit exactly where the rects of the other one are.
+        self.assertEqual(core.find_rect_annotations(FIXTURES / "demo-form-with-sign-fields.pdf"), [])
+
+    def test_030_page_number_of_later_page(self):
+        pdf = add_page_with_rect(self.RECTS_PDF, self._tmp / "two-pages.pdf")
+        rect = core.find_rect_annotations(pdf)[-1]
+        self.assertEqual(rect, core.RectAnnotation(page=2, box="100,200,250,275"))
+        self.assertEqual(rect.field_spec(), "2/100,200,250,275/X1")
+        self.assertEqual(rect.label(), "100,200,250,275 (p. 2)")
+
+    def test_040_rect_from_field_spec(self):
+        self.assertEqual(
+            core.rect_from_field_spec(" 2/100, 200.4,250,275/Some name "),
+            core.RectAnnotation(page=2, box="100,200,250,275"),
+        )
+        for bad in ("", "1/2,3,4/X", "x/1,2,3,4/X", "1/1,2,3,4", "1/a,2,3,4/X", "1/1,2,3,4,5/X"):
+            self.assertIsNone(core.rect_from_field_spec(bad), bad)
+
+    def test_050_remove_rect_from_indirect_annots(self):
+        target = self._tmp / "out.pdf"
+        rect = core.RectAnnotation(page=1, box=self.BOXES[1])
+        self.assertTrue(core.remove_rect_annotation(self.RECTS_PDF, rect, target))
+        remaining = [r.box for r in core.find_rect_annotations(target)]
+        self.assertEqual(remaining, [self.BOXES[0], self.BOXES[2]])
+        self.assertEqual(len(core.find_rect_annotations(self.RECTS_PDF)), 3, "original must stay untouched")
+
+    def test_060_remove_rect_from_direct_annots(self):
+        pdf = add_page_with_rect(self.RECTS_PDF, self._tmp / "two-pages.pdf")
+        target = self._tmp / "out.pdf"
+        rect = core.RectAnnotation(page=2, box="100,200,250,275")
+        self.assertTrue(core.remove_rect_annotation(pdf, rect, target))
+        self.assertEqual(
+            core.find_rect_annotations(target),
+            [core.RectAnnotation(page=1, box=box) for box in self.BOXES],
+        )
+
+    def test_070_remove_missing_rect_writes_nothing(self):
+        target = self._tmp / "out.pdf"
+        for rect in (
+            core.RectAnnotation(page=1, box="1,2,3,4"),  # wrong box
+            core.RectAnnotation(page=2, box=self.BOXES[0]),  # wrong page (does not exist)
+        ):
+            self.assertFalse(core.remove_rect_annotation(self.RECTS_PDF, rect, target), rect)
+        self.assertFalse(target.exists())
+
+    def test_080_stripped_copy(self):
+        copy = core.make_stripped_copy(self.RECTS_PDF, core.RectAnnotation(page=1, box=self.BOXES[0]))
+        try:
+            self.assertEqual(copy.name, self.RECTS_PDF.name)
+            self.assertTrue(copy.parent.name.startswith("signpdf-stripped-"))
+            self.assertEqual(len(core.find_rect_annotations(copy)), 2)
+        finally:
+            core.cleanup_temp_copy(copy)
+        self.assertFalse(copy.parent.exists(), "the temporary directory must be removed as well")
+        self.assertIsNone(
+            core.make_stripped_copy(self.RECTS_PDF, core.RectAnnotation(page=1, box="1,2,3,4"))
+        )
+
+
 class TestExpandPdfPatterns(unittest.TestCase):
     def setUp(self):
         self._cwd = Path.cwd()
@@ -346,7 +422,7 @@ class TestEncryptedPdfDetection(unittest.TestCase):
             # The signature fields of the original survive the round trip.
             self.assertGreaterEqual(len(core.parse_rects(copy.read_bytes())), 3)
         finally:
-            core.cleanup_decrypted_copy(copy)
+            core.cleanup_temp_copy(copy)
 
     def test_080_make_decrypted_copy_wrong_password(self):
         with self.assertRaises(ValueError):
@@ -355,7 +431,7 @@ class TestEncryptedPdfDetection(unittest.TestCase):
     def test_090_cleanup_removes_copy_and_tempdir(self):
         copy = core.make_decrypted_copy(self.enc_empty, "")
         parent = copy.parent
-        core.cleanup_decrypted_copy(copy)
+        core.cleanup_temp_copy(copy)
         self.assertFalse(copy.exists())
         self.assertFalse(parent.exists(), "the temporary directory must be removed as well")
 
@@ -363,7 +439,7 @@ class TestEncryptedPdfDetection(unittest.TestCase):
         """cleanup must never remove a directory it did not create."""
         target = self._tmp / "enc_empty.pdf.dec"
         core.decrypt_pdf(self.enc_empty, "", target)
-        core.cleanup_decrypted_copy(target)
+        core.cleanup_temp_copy(target)
         self.assertFalse(target.exists())
         self.assertTrue(self._tmp.exists())
 
