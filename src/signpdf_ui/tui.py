@@ -486,6 +486,10 @@ class PickGeometryScreen(Screen):
         lv: ListView = self.query_one("#rects", ListView)
         for label in self._rect_labels:
             lv.append(ListItem(label))
+        if rects:
+            # Newer textual versions do not set the index on append; without this
+            # the first "down" would only highlight the first rect.
+            lv.index = 0
         self.query_one("#delete_rect", Checkbox).display = bool(rects)
 
         # mention file name
